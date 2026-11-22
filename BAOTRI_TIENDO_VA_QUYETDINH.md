@@ -5711,3 +5711,72 @@ Mở https://github.com/Vodanhhp/DuAn_BaoTRi/settings/pages và kiểm tra:
 - Công việc được tạm dừng theo yêu cầu người dùng ngày 20/11/2026.
 
 **Điểm tiếp tục chính xác:** bắt đầu bằng việc mở Settings → Pages và kiểm tra/chụp ảnh hai mục `Build and deployment` và `Custom domain`. Không làm lại các bước chẩn đoán workflow đã hoàn thành ở trên, trừ khi có dữ liệu mới.
+
+
+## 136. Rà soát bảo mật RPC membership acceptance owner – 22/11/2026
+
+### Phạm vi
+- Tiếp tục từ checkpoint membership acceptance split-owner (§63) và các kết quả trigger/legacy writer/lock/caller ở §§64–70; đối chiếu trạng thái mới nhất trên branch main.
+- Chỉ đọc catalog BAOTRI-Mini-Test, GitHub source/draft và tài liệu chính thức Supabase, PostgREST, PostgreSQL.
+- Không chạy RPC/API, không tạo test function, không SQL writes/DDL/grants/role changes, không thay Auth user/dữ liệu/secrets/config/deploy. Không đọc hoặc hiển thị secret value.
+
+### Kết quả đã xác minh
+1. **Test catalog**
+   - private schema tồn tại, owner postgres; anon/authenticated/service_role không có USAGE.
+   - Các bảng Saga, member audit và Shared Receipt chưa tồn tại trong Test; các role member_rpc_owner/member_identity_helper/baotri_receipt_guard cũng chưa tồn tại.
+   - RLS bật, FORCE RLS tắt trên Organization/Membership/Role/Permission/Profile/Auth users.
+   - authenticated chỉ có SELECT trên các bảng Organization/Membership/Role đã kiểm tra; service_role có DML rộng và BYPASSRLS trên các bảng public này.
+   - organization_members có UNIQUE (organization_id,user_id); member_roles chưa có UNIQUE (organization_id,member_id), nên invariant một role/membership chưa được database enforce.
+   - auth.uid() hiện đọc request.jwt.claim.sub hoặc request.jwt.claims.sub; auth.role() đọc request JWT role GUC.
+
+2. **Auth trigger và FK**
+   - Auth insert có handle_new_auth_user và sync_auth_user_profile; Auth update email/metadata/email_confirmed_at cũng chạy sync_auth_user_profile.
+   - sync_auth_user_profile upsert profiles; khi email_confirmed_at khác NULL, nó tự UPDATE mọi organization_members status=invited của user thành active. Trigger không kiểm tra invitation ID/digest/expiry/revoke/inviter authority/role/audit/Receipt. Đây là đường kích hoạt membership ngoài acceptance transaction và phải được tách trước khi bật Inbox acceptance mới.
+   - Đã xác nhận FK RESTRICT/CASCADE trên Organization/Membership/Role/Profile; FK checks tạo implicit parent-row locks cần đưa vào lock-order graph. Chi tiết tại CLOUD_MEMBER_MANAGEMENT_RPC_DESIGN.md §93.
+
+3. **Legacy writers**
+   - admin_create_org_membership khóa auth.users FOR UPDATE rồi insert membership/role.
+   - admin_remove_org_membership khóa membership FOR UPDATE rồi DELETE; member_roles bị FK CASCADE.
+   - admin_update_org_member_role không khóa parent membership trước khi thay role assignment.
+   - admin_update_org_member_status lấy row lock tại UPDATE.
+   - Các hàm legacy ghi chỉ có postgres/service_role EXECUTE theo ACL hiện tại; service_role vẫn là một trust boundary rộng, không được dùng làm actor acceptance.
+
+4. **Owner/default ACL**
+   - postgres có membership/SET paths vào các role Supabase hiện hữu; member_rpc_owner chưa có. Hướng owner-transfer đúng là grant member_rpc_owner cho postgres để postgres có thể SET ROLE sang owner; không grant owner cho authenticator/service_role/client roles. ALTER FUNCTION OWNER cần SET ROLE sang owner và owner cần CREATE trên schema; CREATE phải được thu hồi sau transfer.
+   - postgres default ACL trên public cấp quyền rộng cho anon/authenticated/service_role trên table và EXECUTE trên function. private không có custom default ACL row cho postgres; built-in PUBLIC EXECUTE vẫn áp dụng với function mới. Phải revoke mặc định và ACL từng function/table trong cùng transaction.
+   - **Phát hiện lỗi draft Shared Receipt 020:** REVOKE table hiện bỏ sót service_role. Do postgres default ACL cấp table privileges cho service_role và service_role BYPASSRLS, nếu apply nguyên draft thì service_role vẫn có quyền truy cập trực tiếp organization_mutations. Draft chưa áp dụng; không có thay đổi trên Test. Cần sửa trước mọi lần apply.
+   - Draft 021 Saga/Audit đã revoke khỏi PUBLIC, anon, authenticated và service_role; vẫn cần thêm role owner grants sau khi schema/owner được chốt.
+
+### Ma trận grant candidate
+- organizations: SELECT id/status; column UPDATE(updated_at) nếu owner tự SELECT FOR SHARE.
+- organization_members: SELECT id/org/user/status/role; INSERT org/user/legacy role/status/invited_by; column UPDATE(updated_at) chỉ để khóa membership của inviter.
+- member_roles: SELECT + INSERT các cột org/member/role/assigned_by; không UPDATE/DELETE.
+- roles: SELECT id/org/code/is_active; column UPDATE(updated_at) chỉ để khóa Role.
+- role_permissions: SELECT; serialize thay đổi permission bằng parent Role lock.
+- Saga: SELECT + UPDATE các cột acceptance transition; không INSERT/DELETE.
+- Audit: INSERT only.
+- Shared Receipt: SELECT + INSERT + UPDATE các cột finalization; không DELETE.
+- Không cấp profiles/Auth/Vault table grants cho member_rpc_owner; Auth/Vault chỉ qua postgres-owned identity helper.
+- PostgreSQL yêu cầu UPDATE trên ít nhất một column cho SELECT FOR SHARE/FOR UPDATE. Vì vậy lock-only updated_at là một quyền ghi thực sự; lựa chọn giữa column grant và postgres-owned lock helper chưa chốt.
+- Ma trận đầy đủ, column scope và các giới hạn được ghi tại CLOUD_MEMBER_MANAGEMENT_RPC_DESIGN.md §93; đây là candidate, chưa phải SQL grant được duyệt.
+
+### JWT context, lock và replay
+- Về cơ chế, PostgREST đặt JWT claims trong transaction-scoped GUC; PostgreSQL SECURITY DEFINER đổi current_user nhưng không tự xóa GUC. auth.uid() đọc GUC, không đọc current_user. Do đó nested SECURITY DEFINER dự kiến giữ đúng Auth UID nếu không function nào thay request.jwt.*.
+- Đây là kết luận mechanism-level; chưa có PostgREST HTTP test. SQL regression §135 dùng JWT GUC cấu hình thủ công, không chứng minh end-to-end HTTP/JWT. Không tạo test function/API theo giới hạn của phiên này.
+- Candidate lock order: Auth user → Organization → inviter Membership → Role/permission anchor → Saga → Receipt → insert Membership/role → audit → finalize Receipt/Saga. Chưa kết luận global order vì Auth trigger còn side effect, legacy role writer không khóa parent membership, và chưa rà/test hết Organization suspend, Saga revoke/cancel, permission writers, service_role callers, Receipt writers và FK lock interactions.
+- operation_id (Saga) và mutation_id (Receipt) là hai khóa khác nhau. Acceptance phải atomic; same actor + same invitation + same mutation ID + same fingerprint là replay read-only; actor/payload khác phải từ chối; completed Saga với mutation ID mới không được tạo Membership thứ hai. Replay sau khi thành viên bị suspend/remove cần policy riêng.
+
+### Blockers còn mở
+1. Đồng bộ DDL 021 với §49–§52: recipient digest/key version/normalization version; expiry/revocation; state awaiting existing-account acceptance; loại raw normalized_email hoặc thiết kế lưu trữ PII riêng.
+2. Sửa draft 020 để revoke service_role khỏi organization_mutations trước khi apply.
+3. Chốt lock-only UPDATE(updated_at) hay postgres-owned lock helper; thêm UNIQUE (organization_id,member_id) cho member_roles sau preflight.
+4. Chọn rõ một trong hai trust architecture: exposed authenticated split-owner wrapper (§63) hoặc Edge Function + service-credential private RPC (§52). Không giả định service_role request mang JWT UID của invitee.
+5. Chốt lock order toàn cục và chạy two-session concurrency test khi được phê duyệt.
+6. Chạy HTTP/PostgREST nested SECURITY DEFINER test trong một phiên được phê duyệt; hiện chưa thể kết luận runtime.
+
+### Tài liệu và phạm vi thay đổi
+- Đã cập nhật và fetch read-back xác minh: supabase/CLOUD_MEMBER_MANAGEMENT_RPC_DESIGN.md §93 (commit 8b984fa666dc7a5a13a58e2b81f23c8a44408fbd).
+- Section này ghi kết luận và blocker; không sửa migration/draft SQL, source code hoặc Supabase object.
+- Production không được truy cập/thay đổi. Không có secret value nào được đọc hoặc hiển thị.
+
+**Trạng thái:** hoàn tất lượt rà soát read-only; dừng ở các điểm cần bằng chứng runtime/concurrency hoặc cần quyết định thiết kế. Tiếp tục ở checkpoint này trong lượt rà soát sau.
