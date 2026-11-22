@@ -3017,3 +3017,177 @@ Recommended correction before execution: keep the exclusive-trigger assertion in
 Also confirmed statically: import with a fresh mutation ID proceeds through Asset anchor, mutation-ID lock, Settings shared lock/read, counter reconciliation, and Asset identity check; ledger replay exits before the Settings shared lock, as expected. This means the draft's fresh mutation ID is appropriate for exercising that path.
 
 No migration applied, no database writes, Production untouched.
+
+
+## 93. Membership acceptance owner — read-only security review (22/11/2026)
+
+### Scope and evidence boundary
+- Continued the review from the §63 split-owner candidate and the §64–§70 trigger, legacy-writer, caller and lock notes.
+- Read-only catalog inspection was performed on BAOTRI-Mini-Test. GitHub source/draft files and official Supabase, PostgREST and PostgreSQL documentation were reviewed.
+- No SQL writes, DDL, RPC calls, grants, role changes, Auth-user/data changes, secret reads, configuration changes or deployments were performed. No secret value was selected or displayed.
+- All catalog observations below are Test-only. The invitation/audit/Shared Receipt tables described in drafts are not live objects in Test.
+
+### 1. Verified current Test catalog
+
+**Objects and RLS**
+- The private schema exists; owner is postgres. Only postgres currently has schema USAGE. anon, authenticated and service_role have no USAGE on private.
+- Existing functions in private are owned by postgres; their current function ACLs show only postgres:EXECUTE. Granting USAGE on private to a future owner therefore does not, by itself, make those existing functions executable.
+- RLS is enabled and FORCE RLS is false on organizations, organization_members, member_roles, roles, role_permissions, profiles and auth.users.
+- authenticated has SELECT but no direct INSERT/UPDATE/DELETE on the inspected organization, membership and role tables. service_role has broad SELECT/DML on the public organization, membership and role tables and has BYPASSRLS. It has no direct privilege on auth.users in the inspected ACL.
+- postgres has SELECT and UPDATE on auth.users, and SELECT privilege on vault.decrypted_secrets; only privilege metadata was checked, not Vault rows or secret values.
+- auth.uid() is STABLE SECURITY INVOKER and reads request.jwt.claim.sub, falling back to request.jwt.claims ->> sub. auth.role() reads the corresponding request JWT role setting. Neither function derives identity from current_user.
+
+**Acceptance-specific objects**
+- public.organization_member_invite_operations, public.organization_member_audit_events and public.organization_mutations do not exist in the current Test catalog.
+- member_rpc_owner, member_identity_helper and baotri_receipt_guard do not exist in the current Test role catalog. The latter is created only inside the unapplied Shared Receipt draft.
+- organization_members has UNIQUE (organization_id, user_id), so a second membership for the same user/organization is rejected by the database.
+- member_roles has only PRIMARY KEY (organization_id, member_id, role_id). It does not have UNIQUE (organization_id, member_id), so the database still permits more than one role assignment for a membership. The current one-role policy is not yet enforced by this table's constraints.
+
+**Legacy membership writers**
+- admin_create_org_membership is SECURITY DEFINER, owner postgres, search_path empty, row_security off; EXECUTE is limited to postgres and service_role. It reads organization/role, locks auth.users FOR UPDATE, checks profile existence, then inserts membership and role assignment.
+- admin_remove_org_membership locks the membership FOR UPDATE, deletes it and relies on the FK cascade to remove member_roles.
+- admin_update_org_member_role reads the membership without FOR UPDATE, then deletes and inserts role assignments; it does not first lock the parent membership.
+- admin_update_org_member_status reads without an explicit lock, then obtains the membership row lock at UPDATE.
+- The existing has_org_permission, has_org_role and is_org_member helpers are SECURITY DEFINER owned by postgres; they call auth.uid() and read membership/role data.
+
+### 2. Candidate minimum privileges for member_rpc_owner
+
+This matrix is for the §49 existing-account acceptance flow: the invitee is not yet a member; the transaction validates the original inviter's current authority, creates one active membership and one role assignment, writes audit + Receipt, and completes the existing invitation operation. It is a design candidate, not an applied grant list.
+
+| Object | Candidate minimum for member_rpc_owner | Explicitly not granted |
+|---|---|---|
+| public.organizations | SELECT on id,status; column UPDATE on updated_at only if this role itself executes SELECT ... FOR SHARE to serialize organization status | INSERT, DELETE, TRUNCATE, REFERENCES, TRIGGER; no other UPDATE columns |
+| public.organization_members | SELECT on id,organization_id,user_id,status,role; INSERT on organization_id,user_id,role,status,invited_by_user_id; column UPDATE on updated_at only to permit a FOR SHARE lock on the inviter's membership | DELETE; no UPDATE on status or role for the §49 create-on-accept flow |
+| public.member_roles | SELECT on organization_id,member_id,role_id; INSERT on organization_id,member_id,role_id,assigned_by_user_id | UPDATE and DELETE; serialize changes through the parent membership row |
+| public.roles | SELECT on id,organization_id,code,is_active; column UPDATE on updated_at only if the function locks the role row FOR SHARE | INSERT, DELETE and all other UPDATE columns |
+| public.role_permissions | SELECT on organization_id,role_id,permission_code | No DML; every permission writer must lock the parent roles row before changing permission rows |
+| public.organization_member_invite_operations | SELECT of the invitation identity/state/recipient/role/expiry fields; UPDATE only of the acceptance transition fields (status, auth_user_id, auth_user_created_by_operation, resolved_initial_status, membership_id, membership_receipt_mutation_id, version, updated_at, completed_at) | INSERT and DELETE; Admin intent creation/revocation belongs to separate reviewed operations |
+| public.organization_member_audit_events | INSERT only | SELECT, UPDATE, DELETE and TRUNCATE |
+| public.organization_mutations | SELECT + INSERT + UPDATE of finalization fields only (affected_record_refs, result_payload, result_status, completed_at) | DELETE and TRUNCATE; no direct client or service-role access |
+| public.profiles | No grant if the function relies on FK enforcement and does not read profile display data | Do not grant broad profile SELECT merely for FK checks |
+| auth.users, vault.* | No grants to member_rpc_owner; the separate postgres-owned identity helper is the only Auth/Vault boundary | No Auth/Vault schema usage or table access for the membership owner |
+
+Additional schema/function privileges:
+- The membership owner needs USAGE on public and on the non-exposed private schema to call the one identity helper. It does not need CREATE after ownership transfer, and it does not need USAGE on auth or vault when only the postgres-owned helper calls auth.uid() and Vault.
+- Grant EXECUTE on the identity helper only to member_rpc_owner. Revoke helper EXECUTE from PUBLIC, anon, authenticated and service_role. The helper must not accept caller-supplied UID/email, return raw email or return key material.
+- The exposed acceptance wrapper should be executable by authenticated only. Revoke PUBLIC, anon and service_role explicitly; do not make service_role a caller or a member of member_rpc_owner.
+- No sequence privileges are currently justified by the draft schemas; UUID defaults are used.
+
+**Row-lock privilege caveat — not yet closed**
+- PostgreSQL requires UPDATE privilege on at least one column, in addition to SELECT, for SELECT ... FOR UPDATE and SELECT ... FOR SHARE.
+- The updated_at column grants above are therefore lock-enabling column privileges, not business updates. They still technically permit the owner to update that column. If that is not acceptable, move those row-lock operations into a narrowly scoped postgres-owned lock helper instead; that would enlarge the privileged helper's reviewed code surface.
+- member_roles has no updated_at; do not grant UPDATE on assigned_by_user_id or assigned_at just to lock it. Use the parent organization_members row as the serialization anchor, and require every role-assignment writer to lock that parent first.
+- role_permissions has no updated_at; use the parent roles row as the serialization anchor, and require every permission writer to lock that parent first.
+- organization_member_invite_operations and organization_mutations already require UPDATE for their state transitions/finalization, so FOR UPDATE locking is covered by their intended UPDATE privileges.
+- If the final function instead updates an existing invited membership, that is a different operation from §49. It would need a separate, explicit UPDATE(status, updated_at) grant and a distinct audit contract; do not silently add it to the create-on-accept owner.
+
+### 3. Draft/schema mismatches that block a final grant list
+
+021_member_audit_and_invite_saga_DRAFT.sql is not yet aligned with the later existing-account Inbox design:
+- The draft stores normalized_email as plaintext; §52 requires a separate recipient HMAC digest with key-version and normalization-version metadata, and no broadly readable raw email.
+- The draft status CHECK does not include awaiting_existing_account_acceptance.
+- The draft has lease_expires_at for Auth-attempt recovery, but no invitation expires_at or revoked_at.
+- The draft has no recipient digest/key-version/normalization-version columns. Its request fingerprint must also be constrained by contract so raw email is not copied into JSONB.
+- The draft's membership_id and membership_receipt_mutation_id are plain UUID fields, not declared FKs. Decide whether they intentionally remain historical references or should be linked to the organization-scoped membership/Receipt keys.
+- The audit enum contains member.self.activate, while §49 creates a new membership only after explicit acceptance. Confirm whether that action name accurately describes the event or whether a distinct invitation-accepted/create action is needed.
+- The member_roles one-role invariant still needs a UNIQUE (organization_id,member_id) constraint. The current Test snapshot previously showed four memberships with one assignment each, but that snapshot is not a substitute for a fresh preflight immediately before any future migration.
+
+The Shared Receipt draft 020_organization_mutations_receipt_DRAFT.sql has a confirmed ACL omission:
+- The current postgres default ACL for new tables in public grants broad table privileges to anon, authenticated and service_role.
+- The Receipt draft revokes table access from PUBLIC, anon, authenticated, but omits service_role.
+- Because service_role has BYPASSRLS and retains the explicit default table grant, applying this draft as written would leave service_role with direct Receipt table privileges, contrary to the draft's own private-access boundary and the split-owner design.
+- Add service_role to the table REVOKE before any application. This is a draft defect only; the table is absent in Test and no change was made.
+- The same draft creates baotri_receipt_guard as NOLOGIN/NOBYPASSRLS, grants it SELECT through a dedicated RLS policy, grants it temporarily to postgres for function ownership transfer, and revokes temporary CREATE on public. That direction of membership is correct: postgres can SET ROLE to the guard; the guard must not become a member of postgres/service_role/client roles.
+
+### 4. FK and trigger side effects verified
+
+Current Test:
+- organization_members.organization_id -> organizations.id and user_id/invited_by_user_id -> profiles.id are ON DELETE RESTRICT.
+- member_roles(organization_id,member_id) -> organization_members(organization_id,id) and (organization_id,role_id) -> roles(organization_id,id) are ON DELETE CASCADE. assigned_by_user_id -> profiles.id is ON DELETE RESTRICT.
+- roles.organization_id -> organizations.id is ON DELETE RESTRICT.
+- role_permissions(organization_id,role_id) -> roles(organization_id,id) is ON DELETE CASCADE; its permission reference is RESTRICT.
+- profiles.id -> auth.users.id is ON DELETE CASCADE. Membership/provenance FKs can therefore block Auth-user deletion even though profile deletion itself cascades.
+- FK checks on the INSERT path introduce implicit parent-row locking; account for these locks when ordering explicit locks. CASCADE is a delete-side effect, not an INSERT-side effect.
+
+Current Auth triggers:
+- on_auth_user_created runs AFTER INSERT on auth.users and invokes handle_new_auth_user() (SECURITY DEFINER owner postgres), which inserts a profile if absent.
+- on_auth_user_profile_sync_insert runs AFTER INSERT and on_auth_user_profile_sync_update runs AFTER UPDATE OF email, raw_user_meta_data, email_confirmed_at; both invoke sync_auth_user_profile() (SECURITY DEFINER owner postgres).
+- sync_auth_user_profile() upserts profiles; if NEW.email_confirmed_at IS NOT NULL, it updates every organization_members row for that user whose status is invited to active. It does not check invitation ID, recipient digest, expiry, revocation, inviter authority, role mapping, audit or Receipt.
+- organization_members, organizations and profiles have BEFORE UPDATE set_updated_at triggers. No business trigger was found on member_roles, roles or role_permissions.
+- The Auth profile-sync membership update is a live bypass of the proposed explicit acceptance contract. Before enabling the new Inbox acceptance flow, separate profile synchronization from membership activation; do not let Auth confirmation/email/metadata updates activate invitations outside the acceptance transaction.
+
+### 5. Lock order, deadlock and mutation/replay
+
+Observed current paths:
+- Auth profile-sync trigger: auth.users -> profiles -> matching invited organization_members rows.
+- Legacy admin_create_org_membership: explicit Auth-user FOR UPDATE before membership/role INSERT; organization/role are read without explicit row locks.
+- Legacy admin_remove_org_membership: membership FOR UPDATE -> DELETE membership -> FK CASCADE to member_roles.
+- Legacy admin_update_org_member_role: no explicit parent-membership lock before deleting/inserting role assignments.
+- Legacy admin_update_org_member_status: obtains the membership row lock at UPDATE after an unlocked read.
+
+Candidate acceptance order, not a proven global order:
+1. Postgres-owned identity helper locks the invitee's Auth row first and derives current verified email/digest. This follows the live Auth-trigger direction and avoids taking membership first then waiting for Auth.
+2. Lock the Organization row and verify active.
+3. Lock the original inviter's active Membership; verify current users.manage authority. The invitee is not yet a member.
+4. Lock the relevant Role row(s) in stable UUID order; read role_permissions while holding the parent Role serialization lock.
+5. Lock the invitation Saga row FOR UPDATE; verify recipient digest, state, expiry/revocation and requested role.
+6. Claim or read the Shared Receipt using the stable mutation ID.
+7. Insert one Membership and one member_roles row; insert audit; finalize the Receipt and complete the Saga in the same transaction.
+8. Let all FK checks and deferred Receipt finalization complete before commit.
+
+This order is only a candidate. Before approval, all Organization suspend, invitation cancel/revoke, inviter role/status/remove, role-permission changes, legacy service_role callers, Auth trigger paths and Receipt writers must be checked against it. In particular, admin_update_org_member_role must adopt the parent-membership lock protocol or be retired before relying on that row as the serialization anchor. No concurrency/deadlock test was run.
+
+Mutation/replay contract:
+- operation_id identifies the invitation Saga; mutation_id identifies the one acceptance mutation/Receipt. They are not interchangeable. The client must persist and reuse the same mutation ID for retries.
+- Build the Receipt fingerprint server-side from the authenticated actor, organization, invitation operation ID, operation code and immutable invitation/role identity. Never trust a client fingerprint or client-supplied actor/email.
+- First acceptance must atomically commit Membership + exactly one role + audit + final Receipt + Saga completion. Any failure rolls back all of them.
+- Same actor + same invitation + same mutation ID + exact fingerprint is read-only replay. Different actor or changed fingerprint is rejected. A completed Saga presented with a new mutation ID must never create a second Membership; return the canonical prior outcome or reject as key mismatch according to a decision still to be made.
+- The generic Receipt draft requires active membership for replay. That is true immediately after a successful acceptance while the new Membership remains active, but behavior after later suspension/removal needs an explicit decision (deny, or return only a minimal acknowledgement). Do not return stored snapshots merely because a Receipt exists.
+
+### 6. Nested SECURITY DEFINER and PostgREST JWT context
+
+Verified mechanism:
+- PostgREST stores request JWT claims in transaction-scoped settings such as request.jwt.claims; its role impersonation uses SET LOCAL ROLE.
+- PostgreSQL changes current_user while executing SECURITY DEFINER, but session_user remains the connection identity. The request JWT GUC is a transaction setting; changing the effective database role does not itself clear or replace that setting.
+- The current Test definition of auth.uid() reads the request GUC (request.jwt.claim.sub / request.jwt.claims ->> sub), not current_user. Therefore a nested SECURITY DEFINER helper owned by postgres is expected to see the same request UID, provided neither function changes the request JWT GUC.
+- auth.role() similarly reads the request role GUC, not current_user.
+
+Conclusion and limitation:
+- There is no PostgreSQL mechanism by which SECURITY DEFINER automatically loses PostgREST JWT claims. The split-owner design is technically plausible: authenticated calls the narrow wrapper owned by member_rpc_owner; that wrapper calls one postgres-owned private helper; the helper derives auth.uid(), locks auth.users, computes the HMAC from a fixed Vault secret and returns only actor UUID + digest.
+- This is a mechanism-level conclusion, not an end-to-end runtime proof. No actual PostgREST HTTP call or nested test RPC was run, as prohibited. The SQL regression evidence in §135 used manually configured JWT settings and must not be described as an HTTP/JWT integration test.
+- The alternative §52 Edge Function + service-credential private RPC is a different trust architecture. A service-role request does not automatically carry the invitee's PostgREST UID context. Do not combine that path with the §63 assumption that the private helper can derive the invitee from auth.uid(); select one architecture and define its identity handoff explicitly.
+- For the split-owner path, the helper should derive actor itself; the wrapper must not accept actor UID/email from the client. A later approved runtime test must confirm the returned helper actor matches the authenticated user and that missing/mismatched context fails closed.
+
+### 7. Owner chain and default ACL rules for any future implementation
+
+- Candidate member_rpc_owner: NOLOGIN, NOSUPERUSER, NOCREATEDB, NOCREATEROLE, NOREPLICATION, BYPASSRLS; no membership in postgres, service_role, authenticator, authenticated or any privileged group. BYPASSRLS is powerful; it is acceptable only with explicit authorization in the function and exact object grants.
+- To transfer a public function to this owner, PostgreSQL requires the migration role to be able to SET ROLE to the new owner and the new owner to have CREATE on the function schema. The safe direction is member_rpc_owner granted to postgres (so postgres can SET ROLE to it), not the owner granted to service_role/authenticator/client roles. Temporary CREATE on public must be revoked after ownership transfer.
+- Current postgres default ACL in public grants broad table privileges and function EXECUTE to API roles. New public tables/functions must revoke all unwanted direct grants in the same transaction. The Receipt draft's missing service_role revoke is the concrete example.
+- PostgreSQL/Supabase function defaults include PUBLIC EXECUTE. For future helper functions, revoke PUBLIC globally in default privileges (not only schema-scoped), and still explicitly revoke anon/authenticated/service_role on each SECURITY DEFINER function before granting the one intended caller.
+- No custom default ACL currently exists for postgres in private; built-in PUBLIC EXECUTE still applies to newly created functions there. The existing private functions have explicit postgres-only ACLs. The future identity helper must have explicit postgres owner + member_rpc_owner-only EXECUTE.
+- member_rpc_owner should receive USAGE on private but no CREATE there; its only callable private function should be the identity helper. It must not receive Auth/Vault table privileges.
+
+### 8. Status and remaining blockers
+
+Verified: current Auth trigger side effect; legacy writer definitions/ACLs; current FK and role-cardinality constraints; current role membership/default ACL/schema grants; current auth.uid() GUC implementation; official PostgREST/PostgreSQL mechanism for transaction settings, SECURITY DEFINER, row-lock privileges and owner transfer.
+
+Not concluded:
+1. Final schema/column grant matrix until DDL 021 is aligned with digest, expiry, revocation and existing-account acceptance state.
+2. Whether to grant lock-only UPDATE(updated_at) columns or centralize those locks in a postgres-owned helper.
+3. The final global lock order until every writer and server caller is aligned and a two-session test is approved.
+4. Replay behavior after the accepted member is later suspended/removed.
+5. End-to-end PostgREST nested JWT context; this requires a later approved HTTP/runtime test.
+
+Official references:
+- Supabase Database Functions: https://supabase.com/docs/guides/database/functions
+- Supabase JWT: https://supabase.com/docs/guides/auth/jwts
+- PostgREST transaction-scoped settings: https://docs.postgrest.org/en/v13/references/transactions.html
+- PostgREST JWT role impersonation: https://docs.postgrest.org/en/v13/references/auth.html
+- PostgreSQL SECURITY DEFINER and function defaults: https://www.postgresql.org/docs/17/sql-createfunction.html
+- PostgreSQL current_user/session_user: https://www.postgresql.org/docs/17/functions-info.html
+- PostgreSQL role membership SET/INHERIT: https://www.postgresql.org/docs/17/role-membership.html
+- PostgreSQL ALTER FUNCTION OWNER: https://www.postgresql.org/docs/17/sql-alterfunction.html
+- PostgreSQL SELECT FOR SHARE privileges: https://www.postgresql.org/docs/17/ddl-priv.html
+- PostgreSQL explicit locking: https://www.postgresql.org/docs/17/explicit-locking.html
+
+**Final status:** design review only. No Supabase object, role, grant, Auth user, secret, data, configuration or deployment was changed.
